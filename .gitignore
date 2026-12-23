@@ -28,3 +28,15 @@ playwright/.cache/
 # OS
 .DS_Store
 Thumbs.db
+
+# Coverage / tooling output
+.coverage
+backend/.coverage
+coverage/
+htmlcov/
+.pytest_cache/
+.cursor/
+
+# Local demo data (scripts/make_demo_brackets.py, LOCAL_BLOB_DIR)
+demo-brackets/
+.local-blobs/
