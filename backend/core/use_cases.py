@@ -15,6 +15,19 @@ class GenerateUploadUrlsUseCase:
     def execute(self, session_id: str, files: List[str]) -> List[dict]:
         return self.storage.generate_upload_urls(session_id, files)
 
+def _group_job_identity(agency_id: str, idempotency_key: str, idx: int):
+    """Deterministic (job_id, idempotency key) for one scene of a finalize request.
+
+    The key is scoped to the agency, so two customers can never collide on the
+    same client-generated key. The job id is derived from it, so a retried or
+    concurrent finalize for the same scene always maps to the same job (and the
+    same Cloud Tasks task name), instead of creating a duplicate.
+    """
+    import hashlib
+    key = f"{agency_id}:{idempotency_key}_group_{idx}"
+    return f"job_{hashlib.sha256(key.encode()).hexdigest()[:12]}", key
+
+
 class FinalizeJobUseCase:
     def __init__(self, task_queue: ITaskQueue, db: IDatabase):
         self.task_queue = task_queue
@@ -35,8 +48,7 @@ class FinalizeJobUseCase:
                 if not filenames:
                     continue
                     
-                group_job_id = f"job_{uuid.uuid4().hex[:12]}"
-                group_idemp_key = f"{idempotency_key}_group_{idx}"
+                group_job_id, group_idemp_key = _group_job_identity(agency_id, idempotency_key, idx)
                 
                 existing_job = self.db.get_job_by_idempotency_key(group_idemp_key)
                 if existing_job:
@@ -57,8 +69,7 @@ class FinalizeJobUseCase:
                 room_name = f"Scene {idx + 1}"
                 filenames = [p.id for p in group]
                 
-                group_job_id = f"job_{uuid.uuid4().hex[:12]}"
-                group_idemp_key = f"{idempotency_key}_group_{idx}"
+                group_job_id, group_idemp_key = _group_job_identity(agency_id, idempotency_key, idx)
                 
                 existing_job = self.db.get_job_by_idempotency_key(group_idemp_key)
                 if existing_job:
@@ -287,7 +298,6 @@ class ProcessHdrGroupUseCase:
             # GenAI Loop with structural validation gate
             from backend.core.generation_loop import generate_hybrid_hdr, compute_structural_diff
             from google import genai
-            import os
             
             api_key = os.getenv("GEMINI_API_KEY", "dummy-key")
             final_image_bytes = fused_base_bytes

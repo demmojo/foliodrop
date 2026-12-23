@@ -2,6 +2,7 @@ import pytest
 from unittest.mock import MagicMock, patch, AsyncMock
 from backend.infrastructure.adapters import FirestoreAdapter, GCSBlobStorageAdapter, CloudTasksAdapter, RedisPubSubAdapter
 import datetime
+import os
 import asyncio
 
 def test_firestore_adapter():
@@ -172,14 +173,29 @@ def test_gcs_blob_storage_adapter():
             urls = adapter.generate_upload_urls("sess", ["file3.jpg"])
             assert urls[0]["url"].startswith("https://fake-upload")
 
+def test_cloud_tasks_adapter_requires_worker_url():
+    with patch("google.cloud.tasks_v2.CloudTasksClient"), patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("WORKER_URL", None)
+        adapter = CloudTasksAdapter("proj", "reg", "queue")
+        with pytest.raises(RuntimeError, match="WORKER_URL"):
+            adapter.enqueue_job("job", "sess", "room", ["photo"])
+
+
 def test_cloud_tasks_adapter():
-    with patch("google.cloud.tasks_v2.CloudTasksClient"):
+    with patch("google.cloud.tasks_v2.CloudTasksClient"), patch.dict(os.environ, {"WORKER_URL": "https://worker.example.com"}):
         adapter = CloudTasksAdapter("proj", "reg", "queue")
         adapter.enqueue_job("job", "sess", "room", ["photo"])
         
         # test exception in enqueue_job
         adapter.client.create_task.side_effect = Exception("err")
         adapter.enqueue_job("job", "sess", "room", ["photo"])
+
+        # a duplicate (same task name) is treated as already enqueued
+        from google.api_core.exceptions import AlreadyExists
+        adapter.client.create_task.side_effect = AlreadyExists("dup")
+        adapter.enqueue_job("job", "sess", "room", ["photo"])
+        task = adapter.client.create_task.call_args.kwargs["request"]["task"]
+        assert task["name"] == adapter.client.task_path.return_value
 
 @pytest.mark.asyncio
 async def test_redis_pubsub_adapter():

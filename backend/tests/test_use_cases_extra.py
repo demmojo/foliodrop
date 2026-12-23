@@ -362,13 +362,34 @@ def test_finalize_job_skips_empty_file_list_in_group():
 def test_finalize_job_reuses_idempotent_group_job():
     task_queue = FakeTaskQueue()
     db = FakeDatabase()
-    db.save_job("reused", "session", "PENDING", "idem_group_0")
+    db.save_job("reused", "session", "PENDING", "ag:idem_group_0")
     use_case = FinalizeJobUseCase(task_queue, db)
     result = use_case.execute(
         "ag", "session", "idem",
         groups_data=[{"name": "S1", "files": ["a.jpg", "b.jpg"]}],
     )
     assert "reused" in result["job_ids"]
+
+
+def test_finalize_job_identity_is_deterministic_and_agency_scoped():
+    from backend.core.use_cases import _group_job_identity
+    first = _group_job_identity("agency_a", "idem", 0)
+    assert first == _group_job_identity("agency_a", "idem", 0)
+    assert first != _group_job_identity("agency_b", "idem", 0)
+    assert first != _group_job_identity("agency_a", "idem", 1)
+    assert first[0].startswith("job_") and len(first[0]) == 16
+    assert first[1] == "agency_a:idem_group_0"
+
+
+def test_finalize_job_key_from_another_agency_is_not_reused():
+    task_queue = FakeTaskQueue()
+    db = FakeDatabase()
+    db.save_job("other_agency_job", "session", "PENDING", "other:idem_group_0", agency_id="other")
+    result = FinalizeJobUseCase(task_queue, db).execute(
+        "ag", "session", "idem", groups_data=[{"name": "S1", "files": ["a.jpg", "b.jpg"]}],
+    )
+    assert "other_agency_job" not in result["job_ids"]
+    assert result["tasks_count"] == 1
 
 
 @pytest.mark.asyncio

@@ -18,7 +18,7 @@ class FirestoreAdapter(IDatabase):
     def __init__(self):
         # Use google-cloud-firestore directly to specify the named database
         from google.cloud import firestore
-        project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "development-resources-488110")
+        project_id = os.environ.get("GOOGLE_CLOUD_PROJECT")
         
         # When running locally, if credentials are not available, it might fail to init unless we handle it,
         # but since we only use this adapter when GCP_UPLOAD_BUCKET is set (which is usually in Cloud Run),
@@ -419,12 +419,16 @@ class CloudTasksAdapter(ITaskQueue):
         import json
         body_dict = {"job_id": job_id, "session_id": session_id, "room_name": room_name, "photos": photos, "agency_id": agency_id}
         
-        # We need the actual Cloud Run URL to send tasks to.
-        # It's better to pass this as an env var, but for now we can rely on the typical format
-        # or we could get it dynamically. Since we know the format from gcloud run describe:
-        worker_url = os.environ.get("WORKER_URL", f"https://hdr-worker-spqvmwd2la-uc.a.run.app")
+        # Cloud Tasks calls the worker back over HTTPS; deploy.sh sets WORKER_URL
+        # to the service's own Cloud Run URL after the first deploy.
+        worker_url = os.environ.get("WORKER_URL")
+        if not worker_url:
+            raise RuntimeError("WORKER_URL must be set when Cloud Tasks is enabled")
         
         task = {
+            # Naming the task after the (deterministic) job id lets Cloud Tasks
+            # reject a duplicate enqueue from a retried or concurrent finalize.
+            "name": self.client.task_path(self.project_id, self.region, self.queue_name, job_id),
             "http_request": {
                 "http_method": tasks_v2.HttpMethod.POST,
                 "url": f"{worker_url}/api/v1/jobs/process",
@@ -434,8 +438,11 @@ class CloudTasksAdapter(ITaskQueue):
                 "oidc_token": {"service_account_email": os.environ.get("GOOGLE_SERVICE_ACCOUNT_EMAIL")}
             }
         }
+        from google.api_core.exceptions import AlreadyExists
         try:
             self.client.create_task(request={"parent": self.queue_path, "task": task})
+        except AlreadyExists:
+            logger.info("Task for job %s already enqueued; skipping duplicate", job_id)
         except Exception as e:
             logger.error(f"Failed to enqueue task: {e}")
 

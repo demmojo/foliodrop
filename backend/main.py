@@ -71,31 +71,46 @@ def get_database() -> IDatabase:
             app.state.db = FirestoreAdapter()
         return app.state.db
     else:
-        from backend.tests.fakes import FakeDatabase
+        from backend.infrastructure.in_memory import FakeDatabase
         if not hasattr(app.state, "db"):
             app.state.db = FakeDatabase()
         return app.state.db
+
+def _local_blob_storage():
+    """Disk-backed storage for local demo mode (``LOCAL_BLOB_DIR``); never in production."""
+    root = os.environ.get("LOCAL_BLOB_DIR")
+    if not root or _is_production_env():
+        return None
+    from backend.infrastructure.local_storage import LocalDiskBlobStorage
+    existing = getattr(app.state, "local_blobs", None)
+    if existing is None or str(existing.root) != str(os.path.realpath(root)):
+        base_url = os.environ.get("LOCAL_BLOB_BASE_URL", "http://localhost:8080")
+        app.state.local_blobs = LocalDiskBlobStorage(root, base_url)
+    return app.state.local_blobs
 
 def get_blob_storage() -> IBlobStorage:
     bucket = os.environ.get("GCP_UPLOAD_BUCKET")
     if bucket:
         from backend.infrastructure.adapters import GCSBlobStorageAdapter
         return GCSBlobStorageAdapter(bucket)
-    from backend.tests.fakes import FakeBlobStorage
+    local = _local_blob_storage()
+    if local is not None:
+        return local
+    from backend.infrastructure.in_memory import FakeBlobStorage
     return FakeBlobStorage()
 
 def get_task_queue() -> ITaskQueue:
-    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "development-resources-488110")
+    project_id = os.environ.get("GOOGLE_CLOUD_PROJECT", "local-dev")
     region = os.environ.get("REGION", "us-central1")
     queue_name = os.environ.get("CLOUD_TASKS_QUEUE")
     if queue_name:
         from backend.infrastructure.adapters import CloudTasksAdapter
         return CloudTasksAdapter(project_id, region, queue_name)
-    from backend.tests.fakes import FakeTaskQueue
+    from backend.infrastructure.in_memory import FakeTaskQueue
     return FakeTaskQueue()
 
 def get_event_publisher() -> IEventPublisher:
-    from backend.tests.fakes import FakeEventPublisher
+    from backend.infrastructure.in_memory import FakeEventPublisher
     return FakeEventPublisher()
 
 # -----------------------------------------------------------------------------
@@ -199,7 +214,7 @@ def validate_session(req: ValidateSessionRequest, db: IDatabase = Depends(get_da
     return {"valid": True}
 
 @app.post("/api/v1/group-photos")
-async def group_photos_endpoint(req: GroupPhotosRequest):
+async def group_photos_endpoint(req: GroupPhotosRequest, agency_id: str = Depends(get_current_agency_id)):
     import base64
     from google import genai
     import os
@@ -259,7 +274,11 @@ async def group_photos_endpoint(req: GroupPhotosRequest):
         return {"groups": [ [f["name"] for f in req.files[i:i+5]] for i in range(0, len(req.files), 5) ]}
 
 @app.post("/api/v1/upload-urls")
-def generate_upload_urls(req: UploadUrlRequest, storage: IBlobStorage = Depends(get_blob_storage)):
+def generate_upload_urls(
+    req: UploadUrlRequest,
+    storage: IBlobStorage = Depends(get_blob_storage),
+    agency_id: str = Depends(get_current_agency_id),
+):
     use_case = GenerateUploadUrlsUseCase(storage)
     urls = use_case.execute(req.session_id, req.files)
     _log_debug("generate_upload_urls returning", {"urls": urls}, hyp="H1")
@@ -563,3 +582,39 @@ async def override_job_image(
     if result.get("status") == "error":
         raise HTTPException(status_code=400, detail=result.get("message"))
     return result
+
+
+# -----------------------------------------------------------------------------
+# Local demo mode: stand-in for signed GCS URLs (only when LOCAL_BLOB_DIR is set)
+# -----------------------------------------------------------------------------
+def _require_local_blobs():
+    local = _local_blob_storage()
+    if local is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    return local
+
+
+@app.put("/api/v1/local-blobs/{blob_path:path}")
+async def put_local_blob(blob_path: str, request: Request):
+    local = _require_local_blobs()
+    data = await request.body()
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(status_code=status.HTTP_413_CONTENT_TOO_LARGE, detail="Upload too large")
+    try:
+        path = local.write(blob_path, data)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid path") from e
+    return {"path": path}
+
+
+@app.get("/api/v1/local-blobs/{blob_path:path}")
+def get_local_blob(blob_path: str):
+    from fastapi.responses import Response
+    import mimetypes
+    local = _require_local_blobs()
+    try:
+        data = local.read(blob_path)
+    except (ValueError, FileNotFoundError) as e:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found") from e
+    media_type = mimetypes.guess_type(blob_path)[0] or "application/octet-stream"
+    return Response(content=data, media_type=media_type)

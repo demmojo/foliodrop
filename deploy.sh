@@ -10,7 +10,11 @@ BUCKET_NAME="${PROJECT_ID}-hdr-uploads"
 QUEUE_NAME="hdr-queue"
 FRONTEND_SERVICE="hdr-frontend"
 BACKEND_SERVICE="hdr-worker"
-FIREBASE_PROJECT_ID="folio-c9c59"
+FIREBASE_PROJECT_ID="${FIREBASE_PROJECT_ID:-$PROJECT_ID}"
+PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+# Service account used to sign upload URLs and to mint Cloud Tasks OIDC tokens.
+# Defaults to the project's compute service account; override with TASKS_SERVICE_ACCOUNT.
+TASKS_SERVICE_ACCOUNT="${TASKS_SERVICE_ACCOUNT:-${PROJECT_NUMBER}-compute@developer.gserviceaccount.com}"
 
 echo "Deploying to Project: $PROJECT_ID"
 
@@ -89,7 +93,7 @@ gcloud run deploy $BACKEND_SERVICE \
     --timeout 3600 \
     --allow-unauthenticated \
     --quiet \
-    --set-env-vars GCP_UPLOAD_BUCKET=$BUCKET_NAME,CLOUD_TASKS_QUEUE=$QUEUE_NAME,REGION=$REGION,GOOGLE_SERVICE_ACCOUNT_EMAIL=401808792134-compute@developer.gserviceaccount.com,FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID \
+    --set-env-vars GCP_UPLOAD_BUCKET=$BUCKET_NAME,CLOUD_TASKS_QUEUE=$QUEUE_NAME,REGION=$REGION,GOOGLE_SERVICE_ACCOUNT_EMAIL=$TASKS_SERVICE_ACCOUNT,EXPECTED_TASK_INVOKER=$TASKS_SERVICE_ACCOUNT,FIREBASE_PROJECT_ID=$FIREBASE_PROJECT_ID,APP_ENV=production \
     --set-secrets=GEMINI_API_KEY=GEMINI_API_KEY:latest
 
 # Grant Cloud Tasks permissions to invoke backend
@@ -99,6 +103,10 @@ gcloud run services add-iam-policy-binding $BACKEND_SERVICE \
     --role="roles/run.invoker" || true
 
 BACKEND_URL=$(gcloud run services describe $BACKEND_SERVICE --region $REGION --format='value(status.url)')
+
+# Cloud Tasks calls the worker back at its own URL; it is only known after the first deploy.
+gcloud run services update $BACKEND_SERVICE --region $REGION --quiet \
+    --update-env-vars WORKER_URL=$BACKEND_URL
 
 # 5. Deploy Frontend (Cloud Run)
 echo "Deploying Frontend..."
