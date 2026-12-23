@@ -1,106 +1,99 @@
 import numpy as np
 from typing import List
 
-# We'll use try/except for cv2 so that domain tests can mock or run conditionally without it if needed,
-# though cv2 should ideally be installed.
 try:
     import cv2
-except ImportError:
+except ImportError: # pragma: no cover
     cv2 = None
 
 def align_images(images: List[np.ndarray]) -> List[np.ndarray]:
-    # Dense Optical Flow Alignment stub
-    print("Running Dense Optical Flow Alignment")
-    return images  # stub
-
-def extract_window_mask(bright_img: np.ndarray) -> np.ndarray:
     if cv2 is None:
         raise ImportError("cv2 is required")
-    # Semantic Window Masking stub
-    print("Extracting Window Mask")
-    gray = cv2.cvtColor(bright_img, cv2.COLOR_BGR2GRAY)
-    _, mask = cv2.threshold(gray, 240, 255, cv2.THRESH_BINARY)
-    # expand mask slightly
-    kernel = np.ones((5, 5), np.uint8)
-    mask = cv2.dilate(mask, kernel, iterations=1)
-    return mask
-
-def composite_dark_windows(bright_imgs: List[np.ndarray], dark_img: np.ndarray) -> List[np.ndarray]:
-    if cv2 is None:
-        raise ImportError("cv2 is required")
-    print("Compositing dark EV into blown windows")
-    composited_imgs = []
-    for bright_img in bright_imgs:
-        mask = extract_window_mask(bright_img)
-        # 3 channel mask
-        mask_3c = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR) / 255.0
-        
-        # Blend: Where mask is white (blown out), use dark_img. Otherwise use bright_img.
-        composited = (bright_img * (1 - mask_3c) + dark_img * mask_3c).astype(np.uint8)
-        composited_imgs.append(composited)
-        
-    return composited_imgs
+    print("Running AlignMTB")
+    alignMTB = cv2.createAlignMTB()
+    alignMTB.process(images, images)
+    return images
 
 def run_mertens_fusion(images: List[np.ndarray]) -> np.ndarray:
     if cv2 is None:
         raise ImportError("cv2 is required")
-    print("Running Mertens Exposure Fusion")
-    merge_mertens = cv2.createMergeMertens()
+    print("Running Mertens Exposure Fusion (32-bit float)")
+    # Balanced real-estate fusion: keep highlight detail and color depth, but avoid brittle local contrast.
+    merge_mertens = cv2.createMergeMertens(
+        contrast_weight=0.6,
+        saturation_weight=1.2,
+        exposure_weight=2.4,
+    )
+    # Returns float32 in roughly [0, 1]
     res_mertens = merge_mertens.process(images)
-    res_mertens_8bit = np.clip(res_mertens * 255, 0, 255).astype('uint8')
-    return res_mertens_8bit
+    # Strictly clip to [0.0, 1.0] to prevent wraparound
+    res_mertens = np.clip(res_mertens, 0.0, 1.0)
+    return res_mertens
 
-def tiled_onnx_denoise(image: np.ndarray) -> np.ndarray:
-    # Stub for ONNX quantized denoising (e.g. NAFNet Q4)
-    print("Running Tiled ONNX Denoise (512x512 patches with overlap)")
-    return image  # stub
-
-def ai_review_and_edit(image: np.ndarray) -> np.ndarray:
+def apply_real_estate_heuristics(image_float: np.ndarray, darkest_bracket: np.ndarray | None = None) -> np.ndarray:
+    """Applies deterministic polish and local contrast (CLAHE)."""
     if cv2 is None:
         raise ImportError("cv2 is required")
-    print("Running AI Review & Grading (Airy, Crisp, Vibrant)")
-    
-    # Handle alpha channel if present
-    has_alpha = len(image.shape) == 3 and image.shape[2] == 4
-    if has_alpha:
-        img_bgr = cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
-    else:
-        img_bgr = image.copy()
 
-    # 1. Subtle Denoise (Bilateral Filter)
-    # Preserves edges while reducing high-ISO noise before sharpening.
-    img_bgr = cv2.bilateralFilter(img_bgr, d=5, sigmaColor=25, sigmaSpace=25)
-
-    # 2. Balanced Lighting & Lighter Airy Feel (CLAHE on L channel in LAB)
-    # Lifts shadows and equalizes lighting without blowing out window highlights.
-    lab = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2LAB)
-    l, a, b = cv2.split(lab)
+    # Convert float32 BGR to float32 LAB
+    lab_float = cv2.cvtColor(image_float, cv2.COLOR_BGR2LAB)
+    l, a, b = cv2.split(lab_float)
     
-    clahe = cv2.createCLAHE(clipLimit=1.2, tileGridSize=(8, 8))
-    cl = clahe.apply(l)
+    # L channel in float32 LAB is [0, 100]. Scale to 16-bit for CLAHE.
+    l_16 = np.clip((l / 100.0) * 65535.0, 0, 65535).astype(np.uint16)
     
-    lab_merged = cv2.merge((cl, a, b))
-    img_bgr = cv2.cvtColor(lab_merged, cv2.COLOR_LAB2BGR)
-
-    # 3. Slightly More Vibrant/Alive (Saturation boost in HSV)
-    # Use float32 to prevent overflow during multiplication
-    hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-    # 15% increase in saturation, safely clipped
-    hsv[:, :, 1] = np.clip(hsv[:, :, 1] * 1.15, 0, 255)
-    img_bgr = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-
-    # 4. Crisp (Unsharp Masking)
-    # Subtracts a blurred version of the image to enhance edges cleanly.
-    gaussian_blur = cv2.GaussianBlur(img_bgr, (0, 0), 1.5)
-    img_bgr = cv2.addWeighted(img_bgr, 1.25, gaussian_blur, -0.25, 0)
+    # Apply CLAHE
+    # Keep midtone lift subtle while preserving local edge transitions on walls/trim.
+    clahe = cv2.createCLAHE(clipLimit=0.9, tileGridSize=(12, 12))
+    l_clahe = clahe.apply(l_16)
     
-    # 5. Final safety clip
-    img_bgr = np.clip(img_bgr, 0, 255).astype(np.uint8)
-
-    # Re-attach alpha if it was there
-    if has_alpha:
-        b_ch, g_ch, r_ch = cv2.split(img_bgr)
-        alpha = image[:, :, 3]
-        return cv2.merge((b_ch, g_ch, r_ch, alpha))
+    # Scale back to float32 L channel [0.0, 100.0]
+    l_out_float = (l_clahe.astype(np.float32) / 65535.0) * 100.0
     
-    return img_bgr
+    # Perform Unsharp Masking on the L channel to avoid color fringing and chromatic aberration
+    # Blur the L channel
+    gaussian_blur = cv2.GaussianBlur(l_out_float, (0, 0), 2.0)
+    # unsharp_mask = original + (original - blur) * amount
+    # Slightly stronger unsharp to recover micro-detail without pushing "crunchy HDR".
+    l_unsharp = l_out_float + (l_out_float - gaussian_blur) * 0.18
+    # Clip to valid L range
+    l_unsharp = np.clip(l_unsharp, 0.0, 100.0)
+    
+    # Merge back and convert to BGR float32
+    lab_merged = cv2.merge((l_unsharp, a, b))
+    bgr_out_float = cv2.cvtColor(lab_merged, cv2.COLOR_LAB2BGR)
+    
+    # 1. Edge-Preserving Noise Reduction
+    # Decrease sigmaColor to prevent large blotchy "watercolor" areas on flat walls
+    polished_float = cv2.bilateralFilter(bgr_out_float, d=5, sigmaColor=0.06, sigmaSpace=9.0)
+    
+    # Gentle tone remap to keep interiors bright while preserving contrast in corners.
+    gamma = 1.12
+    unsharp = np.power(np.clip(polished_float, 0.0, 1.0), 1.0 / gamma)
+
+    # Soft S-curve for clearer subject contrast without hard clipping in highlights.
+    contrast_gain = 1.06
+    unsharp = np.clip((unsharp - 0.5) * contrast_gain + 0.5, 0.0, 1.0)
+
+    # Optional window highlight recovery:
+    # Do this at the end so later contrast steps do not re-clip recovered details.
+    if darkest_bracket is not None:
+        dark_float = darkest_bracket.astype(np.float32) / 255.0
+        if dark_float.shape[:2] != unsharp.shape[:2]:
+            dark_float = cv2.resize(
+                dark_float,
+                (unsharp.shape[1], unsharp.shape[0]),
+                interpolation=cv2.INTER_AREA,
+            )
+
+        fused_luma = cv2.cvtColor(unsharp, cv2.COLOR_BGR2GRAY)
+        dark_luma = cv2.cvtColor(dark_float, cv2.COLOR_BGR2GRAY)
+        blown_mask = (fused_luma > 0.88) & (dark_luma < (fused_luma - 0.04))
+        blend_alpha = np.clip((fused_luma - 0.88) / 0.12, 0.0, 1.0) * 0.75
+        blend_alpha = blend_alpha * blown_mask.astype(np.float32)
+        unsharp = unsharp * (1.0 - blend_alpha[:, :, None]) + dark_float * blend_alpha[:, :, None]
+        unsharp = np.clip(unsharp, 0.0, 1.0)
+
+    # Downsample to 8-bit for final JPEG output
+    bgr_8_out = np.clip(unsharp * 255.0, 0, 255).astype(np.uint8)
+    return bgr_8_out
