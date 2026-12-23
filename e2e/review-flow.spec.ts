@@ -18,8 +18,8 @@ test.describe('Review Flow', () => {
       { name: 'b2.jpg', mimeType: 'image/jpeg', buffer: jpegBuffer },
     ]);
 
-    await expect(page.getByText(/ready for fusion/i)).toBeVisible({ timeout: 20000 });
-    await page.getByRole('button', { name: /commence processing/i }).click();
+    await expect(page.getByText(/ready to enhance/i)).toBeVisible({ timeout: 20000 });
+    await page.getByRole('button', { name: /enhance photos/i }).click();
     await expect(page.getByText(/processing your shoot/i)).toBeVisible({ timeout: 20000 });
     await expect(page.getByText(/ready for export/i)).toBeVisible({ timeout: 60000 });
   });

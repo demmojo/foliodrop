@@ -5,7 +5,8 @@ import { auth } from '@/lib/firebase';
 import { onAuthStateChanged } from 'firebase/auth';
 
 vi.mock('@/lib/firebase', () => ({
-  auth: { currentUser: null }
+  auth: { currentUser: null },
+  isDemoMode: false,
 }));
 
 vi.mock('firebase/auth', () => ({
