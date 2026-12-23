@@ -1,125 +1,140 @@
 # Folio
 
-Next-Gen luxury serverless HDR platform for real estate agents and professional photographers. Folio provides a "Pro Utility" interface to upload bracketed exposures (e.g., -2, 0, +2 EV) and process them into stunning, architecturally accurate HDR images using advanced optical flow and AI-driven grading.
+**Bracketed real-estate photos in, balanced HDR images out, with a deterministic check on every AI edit before anyone sees it.**
 
-## Key Features
+![Before/after slider: the 0 EV frame on the left has a blown-out window; the fused result on the right recovers the view](docs/screenshots/01-before-after.png)
 
-*   **Zero-Click Processing Pipeline**: Drag and drop 3, 5, or 7-bracket sets. The system automatically groups, aligns, and fuses exposures.
-*   **Pro Utility Aesthetic**: A clean, accessible, and fast Next.js UI optimized for power users.
-*   **Interactive "Before/After" Slider**: Pixel-peep your results using the interactive slider in the Exposure Modal to compare the median raw exposure with the final fused image.
-*   **Internationalization (i18n)**: Full support for English, Slovak (Slovenčina), Spanish (Español), Italian (Italiano), and Greek (Ελληνικά).
-*   **Dark Mode**: Seamless light and dark mode toggling, respecting system preferences and eliminating eye strain in dark editing rooms.
-*   **Client-Side ZIP Export**: Package all your fused deliverables directly in the browser and download them instantly.
-*   **Secure 48-Hour Sessions**: Workspaces are tied to a unique session ID. Files are safely auto-deleted after 48 hours to protect client privacy.
-*   **Hybrid CV + Generative Backend**: OpenCV-based deterministic fusion and alignment, with optional generative refinement guarded by structural QA and safe fallback.
+<sub>Screenshots come from the app running locally in demo mode, on computer-generated rooms (`scripts/make_demo_brackets.py`). The AI step is off in demo mode, so the "after" here is the deterministic OpenCV composite.</sub>
 
-## Architecture
+## What it does
 
-Folio is built on a highly scalable, local-cloud-hybrid architecture deployed to Google Cloud Platform (GCP).
+Real-estate photographers shoot every room 3, 5 or 7 times at different exposures, because no single frame can hold both a bright window and a dim corner. Folio takes a whole shoot dropped into the browser and:
 
-### Frontend (Next.js)
-- **Framework**: Next.js 16 (App Router)
-- **Styling**: Tailwind CSS 4
-- **State Management**: Zustand
-- **Uploads**: Direct-to-GCS signed URL `PUT` uploads with client-side concurrency limits
-- **Key Components**: `UploadFlow`, `ReviewGrid`, `BeforeAfterSlider`, `ProcessingConsole`
+1. **Groups the photos into scenes** from EXIF capture time and exposure data, with a Gemini visual fallback when EXIF is missing.
+2. **Uploads them straight to storage** with signed URLs, so the API never relays image bytes.
+3. **Checks that each group really is one scene** before merging anything, then aligns and fuses the brackets into an HDR composite.
+4. **Optionally refines the composite with Gemini**, and only keeps the edit if it passes a structural check against the original.
+5. **Puts everything in a review queue.** Anything the checks were unsure about is flagged and shows the reason. Approved images export as a ZIP.
 
-### Backend (FastAPI)
-- **Framework**: FastAPI (Python 3.x)
-- **Computer Vision**: OpenCV, scikit-image, numpy
-- **AI Models**: OpenCV pipeline with optional Gemini-based refinement and deterministic QA fallback
-- **Progress Contract**: Frontend batch-status polling APIs (with backend event abstractions)
-- **Architecture Pattern**: Hexagonal Architecture (Ports & Adapters)
+| Scene grouping from EXIF | Review queue with a flagged scene |
+|---|---|
+| ![Nine uploads grouped into three scenes, each showing -2/0/+2 EV with shutter speed](docs/screenshots/02-scene-grouping.png) | ![Two approved images ready for export; one scene flagged by the same-scene check, with the reason shown](docs/screenshots/03-review-queue.png) |
 
-### Infrastructure (GCP)
-- **Compute**: Google Cloud Run (Frontend & Backend)
-- **Storage**: Google Cloud Storage (with 48-hour Object Lifecycle Management)
-- **Database**: Google Cloud Firestore (Session metadata)
-- **Task Queue**: Google Cloud Tasks (Asynchronous processing)
-- **Deployment**: Idempotent `deploy.sh` and `deploy_frontend.sh` scripts
+## How it works
 
----
-
-## ⚠️ Production & Operational Context (Read Before Scaling)
-
-Folio operates in a high-compute, data-heavy domain. Operating this at scale requires strict adherence to the following architectural constraints and business realities:
-
-### 1. Compute Economics & Abuse Prevention
-HDR fusion and refinement are CPU/RAM intensive. **Production deployments must enforce strict authentication and request limits.**
-*   **Risk**: A malicious actor or sudden viral traffic can trigger massive Cloud Run scaling, exhausting GCP billing credits.
-*   **Mitigation**: Before launching to production, you **must** implement authentication (e.g., Firebase Auth/Clerk), enforce strict payload limits on GCS pre-signed URLs, and introduce Stripe billing tiers to offset compute costs.
-
-### 2. OOM (Out Of Memory) Handling & Cloud Tasks
-Fusing 7-bracket, 42-megapixel RAW/JPEG images requires significant RAM. If a Cloud Run instance exceeds its memory limit, GCP will kill the container with a `SIGKILL`. 
-*   **Risk**: Cloud Tasks will see the 500 error and retry the job indefinitely, creating an infinite loop of OOM kills that drives up costs.
-*   **Mitigation**: Cloud Run memory limits must be heavily provisioned (e.g., 4GB+ per instance). Cloud Tasks queues must be explicitly configured with `max_retry_duration` and dead-letter queues.
-
-### 3. Session Security & Data Privacy
-Session/room codes are human-readable for workflow continuity, so they should be treated like shareable access tokens rather than secrets.
-*   **Risk**: Real estate photos are often under strict pre-listing embargo. If a session URL leaks, unauthorized users can view the deliverables.
-*   **Mitigation**: Production deployments should upgrade from anonymous UUID sessions to authenticated user-tenant workspaces.
-
-### 4. Serverless State & Progress Delivery
-The current UI tracks progress via periodic polling (`/api/v1/jobs/batch-status`).
-*   **Risk**: Excessive polling intervals can increase API load or make progress feel stale.
-*   **Mitigation**: Keep polling cadence adaptive, and monitor API latency/error budgets in production.
-
----
-
-## Project Structure
-
-```
-folio/
-├── frontend/
-│   ├── src/
-│   │   ├── app/            # Next.js App Router (page.tsx, layout.tsx, globals.css)
-│   │   ├── components/     # React UI Components (UploadFlow, ReviewGrid, ThemeToggle, etc.)
-│   │   ├── hooks/          # Custom React Hooks (useImageProcessor, useTranslation)
-│   │   └── i18n/           # Multi-language dictionaries
-│   ├── e2e/                # Playwright end-to-end tests
-│   └── package.json
-├── backend/
-│   ├── core/               # Domain logic (use_cases.py, ports.py, vision.py, grouping.py)
-│   ├── infrastructure/     # External adapters (Firestore, GCP Storage, Redis)
-│   ├── tests/              # Pytest unit and integration tests
-│   ├── main.py             # FastAPI entry point
-│   └── requirements.txt
-├── deploy.sh               # Full stack GCP deployment script
-└── deploy_frontend.sh      # Frontend-only GCP deployment script
+```mermaid
+flowchart LR
+    A[Browser<br/>drop a shoot] -->|EXIF grouping| B[Signed PUT uploads<br/>to Cloud Storage]
+    B --> C[POST /finalize-job<br/>one deterministic job per scene<br/>budget charged in a Firestore transaction]
+    C --> D[Cloud Tasks<br/>one named task per job]
+    D --> E{Same-scene check<br/>SIFT + MAGSAC++}
+    E -- fails --> F[Flag for review<br/>show median bracket]
+    E -- passes --> G[AlignMTB + Mertens fusion<br/>deterministic composite]
+    G --> H{Gemini key set?}
+    H -- no: demo mode --> R[Review queue]
+    H -- yes --> I[Gemini edit<br/>composite + darkest bracket]
+    I --> J{Structural gate<br/>inlier ratio + void grid}
+    J -- passes --> R
+    J -- fails, retries left --> I
+    J -- 4 attempts failed --> K[Return composite<br/>flagged for a person] --> R
+    F --> R
 ```
 
-## Getting Started
+The backend is hexagonal: use cases in `backend/core` depend on ports (`IDatabase`, `IBlobStorage`, `ITaskQueue`), with Google Cloud adapters for production and in-memory or on-disk adapters for local runs and tests. More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/how-folio-works.md](docs/how-folio-works.md).
 
-### Prerequisites
-- Node.js (v20+)
-- Python 3.10+
-- Google Cloud CLI (`gcloud`) installed and authenticated
+## Engineering decisions worth a look
 
-### Local Development - Backend
-1. Navigate to the `backend` directory.
-2. Create a virtual environment: `python -m venv venv && source venv/bin/activate`
-3. Install dependencies: `pip install -r requirements.txt`
-4. Run the server: `uvicorn main:app --reload --port 8080`
+**The AI output is never trusted by default.** Generative image models will quietly move a doorway or invent a window. After every Gemini edit, [`compute_structural_diff`](backend/core/generation_loop.py) matches SIFT features between the composite and the edit, fits a MAGSAC++ homography, and rejects the edit if fewer than 12% of matches are inliers, or if more than 55% of a 10×10 grid has no inliers (a large region that was repainted). A rejected edit is retried, up to four attempts in total. If none pass, the user gets the unedited composite, flagged for a person, with the score of every attempt saved. Blank, featureless walls are treated as "uncertain", not as failures, so they don't cause false rejections.
 
-### Local Development - Frontend
-1. Navigate to the `frontend` directory.
-2. Install dependencies: `npm install`
-3. Run the development server: `npm run dev`
+**A cheap check runs before the expensive one.** [`bracket_consistency.py`](backend/core/bracket_consistency.py) refuses to merge brackets that aren't the same shot. It checks aspect ratio, size, SIFT/MAGSAC++ matches with limits on shift, scale, rotation and perspective, and falls back to a colour check when walls have too few features. A mismatched group is flagged with the reason instead of being fused into a smeared image. You can see it working in the review screenshot above: the demo kitchen's +2 EV frame is so overexposed that it matched too few features, so the scene went to a person.
 
-### Testing
-- **Backend**: `pytest`
-- **Frontend Unit**: `npm run test`
-- **End-to-End**: `npx playwright test`
+**Model cost is controlled.** Each edit sends **two images instead of six**: the fused composite and the darkest bracket, which carries the window detail. The earlier design sent the composite plus all five brackets ([cost plan](docs/plans/2026-04-22-001-refactor-cost-optimization-plan.md)). Files are uploaded to Gemini once, outside the retry loop. Each customer has a **monthly budget** (default $50, estimated at $0.135 per scene). It is charged in a **Firestore transaction** at finalize time, so two concurrent requests can't both spend the last of it.
 
-## Deployment
+**Jobs are idempotent.** The browser sends an idempotency key with each batch. Every scene gets a job id derived from `(customer, key, scene index)`, and that id is also the Cloud Tasks task name. A retried request reuses the existing job, and a duplicate enqueue is rejected by Cloud Tasks itself. Keys are scoped per customer, so two customers can't collide on the same key.
 
-Deployment to Google Cloud Platform is fully automated via bash scripts.
+**Tenancy and transport are locked down.** With `APP_ENV=production` (which `deploy.sh` sets), every route that reads customer data or costs money requires a Firebase ID token. Only session-code generation and validation stay public. Result URLs are short-lived signed URLs that are refreshed before they expire, and only for blobs the caller's agency owns. `/jobs/process` verifies the Cloud Tasks OIDC token in the app, because the service has to stay publicly reachable for the web client.
 
-1. Ensure you are authenticated with GCP: `gcloud auth login`
-2. Set your active project: `gcloud config set project <your-project-id>`
-3. Run the deployment script from the project root:
-   ```bash
-   ./deploy.sh
-   ```
+**Reviewed results improve later edits.** Before/after pairs that a user approves can be stored as few-shot examples for that agency's later Gemini edits, after passing the same same-scene check.
 
-The script is idempotent and handles enabling necessary APIs, creating the Cloud Tasks queue, configuring GCS buckets (with CORS and 48h expiration), and deploying the Cloud Run services.
+## Tech stack
+
+| Layer | Choice |
+|---|---|
+| Frontend | Next.js 16 (App Router), React 19, TypeScript, Tailwind CSS 4, Zustand, exifr, JSZip; English, Slovak, Spanish, Italian and Greek; light and dark themes |
+| Backend | Python, FastAPI, OpenCV (SIFT, MAGSAC++, AlignMTB, Mertens fusion), NumPy, Pillow / pillow-heif |
+| AI | Google Gemini (`google-genai`) for optional refinement and visual grouping fallback |
+| Cloud | Cloud Run, Cloud Storage (48-hour lifecycle rule), Firestore, Cloud Tasks, Firebase Auth, Secret Manager |
+| Tests | pytest + pytest-cov (100% line and branch coverage enforced on `backend/core` and `backend/main.py`), Vitest + Testing Library, Playwright |
+
+## Quick start (local demo mode, no cloud account)
+
+Demo mode runs the whole pipeline on your machine. Uploads are stored on disk and served by the API, data is held in memory, sign-in is skipped, and **the Gemini step is off**, so you see the deterministic OpenCV composite.
+
+```bash
+# 1. Backend (from the repo root)
+python -m venv .venv && source .venv/bin/activate
+pip install -r backend/requirements.txt
+LOCAL_BLOB_DIR=.local-blobs uvicorn backend.main:app --port 8080
+
+# 2. Sample brackets: three synthetic rooms x three exposures, with EXIF
+python scripts/make_demo_brackets.py demo-brackets
+
+# 3. Frontend (new terminal)
+cd frontend
+cp .env.example .env.local        # NEXT_PUBLIC_DEMO_MODE=true
+npm install
+npm run dev                       # open http://localhost:3000
+```
+
+Drop the nine files from `demo-brackets/` onto the page, click **Enhance Photos**, then review and export.
+
+![Upload screen in dark mode](docs/screenshots/04-upload-dark.png)
+
+To enable AI refinement, set `GEMINI_API_KEY` for the backend. For production, `./deploy.sh` provisions the Cloud Tasks queue, the bucket with CORS and the 48-hour lifecycle rule, the Cloud Run services and the environment variables. See `backend/.env.example` for the full list.
+
+<img src="docs/screenshots/05-mobile-review.png" alt="Review queue on a phone-sized screen" width="260" align="right">
+
+## Tests
+
+```bash
+# Backend: 196 tests, coverage gate at 100%
+pip install -r backend/requirements.txt -r backend/requirements-test.txt
+cd backend && PYTHONPATH=.. python -m pytest
+
+# Frontend: 146 tests
+cd frontend && npm test
+
+# End-to-end (Playwright; starts both servers)
+npm install && npx playwright test
+```
+
+One backend test runs on real bracketed photos and skips itself when the sample folder is missing. The repo doesn't include those photos.
+
+## Status and roadmap
+
+Folio is a **beta**. It is complete end to end and has deploy scripts for Google Cloud. This public build runs in demo mode.
+
+Known gaps, from the [adversarial review](docs/reviews/2026-04-adversarial-review.json) and since:
+
+- [ ] Processing failures are recorded on the job but return HTTP 200 to Cloud Tasks, so Cloud Tasks doesn't retry them. Return 5xx for retryable errors.
+- [ ] A worker killed by running out of memory leaves its job in `PROCESSING`. Add a lease or timeout and a dead-letter queue.
+- [ ] The structural gate's thresholds (12% inliers, 55% void) were tuned by hand. Measure false-accept and false-reject rates on a labelled set.
+- [ ] Unlike the pre-merge check, the post-edit gate doesn't limit how far the homography may shift or scale the image.
+- [ ] Single-photo "scenes" are rejected instead of passed through.
+- [ ] Run the Playwright suite in CI.
+
+<br clear="right">
+
+## Repository layout
+
+```
+backend/
+  core/              use cases, ports, CV pipeline, structural gate, auth
+  infrastructure/    Firestore / GCS / Cloud Tasks adapters, in-memory + local-disk adapters
+  tests/             pytest suite
+frontend/src/        Next.js app, components, Zustand stores, i18n
+e2e/                 Playwright specs
+scripts/             demo data generator
+docs/                architecture notes, design plans, review, screenshots
+deploy.sh            idempotent GCP deployment
+```
